@@ -4,6 +4,9 @@
 
 Adafruit_BMP280 bmp; // I2C
 
+#define LED_PIN PC4
+#define ADC_PIN PA_2
+
 void setup ()
 {
   Serial.begin(9600);
@@ -13,8 +16,11 @@ void setup ()
   Wire.setSCL(PB6);
   Wire.begin();
 
+
+
   status = bmp.begin();
-  if (!status) {
+  if (!status) 
+  {
     Serial.println(F("Could not find a valid BMP280 sensor, check wiring or "
                       "try a different address!"));
     Serial.print("SensorID was: 0x"); Serial.println(bmp.sensorID(),16);
@@ -24,6 +30,9 @@ void setup ()
     Serial.print("        ID of 0x61 represents a BME 680.\n");
     while (1) delay(10);
   }
+
+    pinMode(LED_PIN, OUTPUT);
+    digitalWrite(LED_PIN, HIGH); //idle high between pulses
 
   /* Default settings from datasheet. */
   bmp.setSampling(Adafruit_BMP280::MODE_NORMAL,     /* Operating Mode. */
@@ -43,10 +52,17 @@ void loop ()
     Serial.print(bmp.readPressure());
     Serial.println(" Pa");
 
-    Serial.print(F("Approx altitude = "));
-    Serial.print(bmp.readAltitude(1013.25)); /* Adjusted to local forecast! */
-    Serial.println(" m");
-
     Serial.println();
     delay(2000);
+
+    digitalWrite(LED_PIN, LOW); //LED on
+    delayMicroseconds(280);
+    int raw = analogRead(ADC_PIN);
+    delayMicroseconds(40);
+    digitalWrite(LED_PIN, HIGH);
+
+    Serial.print("Raw ADC: ");
+    Serial.print(raw);
+
+    delay(10);
 }
