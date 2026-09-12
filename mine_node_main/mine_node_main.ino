@@ -6,6 +6,8 @@ Adafruit_BMP280 bmp; // I2C
 
 #define LED_PIN PC4
 #define ADC_PIN PA_2
+#define buttonPin PE_3  // the number of the pushbutton pin
+int buttonState = 0;
 
 void setup ()
 {
@@ -15,6 +17,7 @@ void setup ()
   Wire.setSDA(PB7);
   Wire.setSCL(PB6);
   Wire.begin();
+  pinMode(buttonPin, INPUT_PULLDOWN); // initialize the pushbutton pin as an input:
 
 
 
@@ -65,4 +68,17 @@ void loop ()
     Serial.print(raw);
 
     delay(10);
+
+  buttonState = digitalRead(buttonPin);   // read the state of the pushbutton value:
+
+  // check if the pushbutton is pressed. If it is, the buttonState is HIGH:
+  if (buttonState == HIGH) 
+  {
+    // turn LED on:
+    Serial.println(F("PTT ON"));
+  } else 
+  {
+    // turn LED off:
+    Serial.println(F("PTT OFF"));
+  }
 }
