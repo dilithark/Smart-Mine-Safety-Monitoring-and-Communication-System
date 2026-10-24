@@ -1,0 +1,185 @@
+#include <SPI.h>
+#include <Wire.h>
+#include <I2S.h>
+#include <UIPEthernet.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <sps30.h>
+
+// --- PA3 ආකෘතියට අනුව පින් සැකසුම් ---
+#define BUTTON_PIN    PE3   
+#define MIC_PIN       PA1   
+#define ONE_WIRE_BUS  PA0   
+#define ENC_CS_PIN    PB12  // SPI2 CS
+
+// --- Audio RAM Buffer ---
+#define BUFFER_SIZE   64000 
+uint8_t audioBuffer[BUFFER_SIZE];
+uint32_t audioIndex = 0;
+
+// Objects නිර්මාණය
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature ds18b20(&oneWire);
+SPS30 sps30;
+EthernetUDP Udp;
+
+// ජාල සැකසුම්
+byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
+IPAddress ip(192, 168, 1, 50);        // STM32 Static IP
+IPAddress myDns(192, 168, 1, 1);       
+IPAddress gateway(192, 168, 1, 1);     
+IPAddress subnet(255, 255, 255, 0);    
+IPAddress targetIP(192, 168, 1, 10);  // MacBook IP
+unsigned int targetPort = 50010;      // UDP Target Port
+
+const int audioInterval = 125;      // 8kHz (125us)
+unsigned long lastAudioSample = 0;
+unsigned long lastSensorUpdate = 0; 
+const unsigned long sensorInterval = 1000; 
+
+bool oldButtonState = LOW; // Standard PTT සඳහා ආරම්භක අවස්ථාව LOW වේ (3.3V ක්‍රමයට)
+bool isRecording = false;
+bool spsFound = false;
+
+void setup() {
+  Serial.begin(115200);
+  delay(2000); 
+
+  Serial.println("\n==============================================");
+  Serial.println(">>> Smart-Mine Standard PTT Node Initialized <<<");
+  Serial.println("==============================================");
+
+  pinMode(BUTTON_PIN, INPUT_PULLDOWN); 
+  pinMode(MIC_PIN, INPUT);
+
+  // 1. DS18B20 Temp Sensor ආරම්භ කිරීම
+  ds18b20.begin();
+
+  // 2. SPS30 Dust Sensor I2C1 හරහා ආරම්භ කිරීම
+  Wire.setSCL(PB6); Wire.setSDA(PB7);
+  Wire.begin();
+  if (sps30.begin(&Wire) == 0 && sps30.start() == 0) {
+    spsFound = true;
+    Serial.println("[SUCCESS] Sensirion SPS30 Sensor Connected.");
+  } else {
+    Serial.println("[WARNING] SPS30 Sensor Not Found!");
+  }
+
+  // 3. SPI2 බ්ලොක් එක ENC28J60 සඳහා සක්‍රීය කිරීම
+  SPI.setMOSI(PB15); 
+  SPI.setMISO(PB14); 
+  SPI.setSCLK(PB13);
+  SPI.begin(); 
+
+  Ethernet.init(ENC_CS_PIN); 
+  Ethernet.begin(mac, ip, myDns, gateway, subnet);
+  Udp.begin(8888); 
+
+  // 4. Hardware I2S3 බ්ලොක් එක 8kHz වේගයෙන් ආරම්භ කිරීම
+  if (I2S.begin(I2S_PHILIPS_MODE, 8000, 8)) {
+    Serial.println("[SUCCESS] Digital I2S Hardware Audio Ready.");
+  }
+
+  Serial.print("[STATUS] Node IP: ");
+  Serial.println(Ethernet.localIP());
+  Serial.println("Ready. Press and hold the PTT Button to Speak...");
+}
+
+void loop() {
+  bool currentButtonState = digitalRead(BUTTON_PIN);
+
+  // --- කොටස A: තත්පරයෙන් තත්පරයට සෙන්සර් දත්ත Local Monitor එකට දීම (පටිගත නොවන විට) ---
+  if (!isRecording) {
+    if (millis() - lastSensorUpdate >= sensorInterval) {
+      lastSensorUpdate = millis();
+      
+      ds18b20.requestTemperatures();
+      float temp = ds18b20.getTempCByIndex(0);
+      
+      struct sps30_measurement m;
+      float pm25 = 0.0;
+
+      if (spsFound && sps30.read(&m) == 0) {
+        pm25 = m.pm25;
+      }
+      
+      Serial.print("[LIVE LOG] Temp: "); 
+      Serial.print(temp, 1);
+      Serial.print(" °C | PM2.5: "); 
+      Serial.print(pm25, 1); 
+      Serial.println(" ug/m³");
+    }
+  }
+
+  // --- කොටස B: PTT RECORDING (බොත්තම ඔබාගෙන සිටින විට - Button is PRESSED) ---
+  if (currentButtonState == HIGH && oldButtonState == LOW && !isRecording) {
+    Serial.println("\n[PTT STATUS] Button Pressed -> Recording Audio into RAM... Speak now!");
+    audioIndex = 0; 
+    isRecording = true;
+  }
+
+  if (isRecording && currentButtonState == HIGH) {
+    if (micros() - lastAudioSample >= audioInterval) {
+      lastAudioSample = micros();
+      if (audioIndex < BUFFER_SIZE) {
+        audioBuffer[audioIndex++] = analogRead(MIC_PIN) >> 4; // 8-bit storage
+      } else {
+        Serial.println("[WARNING] RAM Buffer Full! Release button to transmit data.");
+        isRecording = false;
+      }
+    }
+  }
+
+  // --- කොටස C: TRANSMIT & LOCAL PLAYBACK (බොත්තම අතහළ සැනින් - Button is RELEASED) ---
+  if (currentButtonState == LOW && oldButtonState == HIGH && isRecording) {
+    Serial.println("[PTT STATUS] Button Released -> Stop Recording. Streaming Data...");
+    isRecording = false;
+
+    // සෙන්සර් දත්ත ලබාගෙන Payload එක සෑදීම
+    ds18b20.requestTemperatures();
+    float finalTemp = ds18b20.getTempCByIndex(0);
+    
+    struct sps30_measurement m;
+    float finalPm25 = 0.0;
+    if (spsFound && sps30.read(&m) == 0) {
+      finalPm25 = m.pm25;
+    }
+
+    String payload = "DATA|Temp:" + String(finalTemp, 2) + "C|PM25:" + String(finalPm25, 2) + "ug/m3\n";
+    
+    // 1. සෙන්සර් දත්ත String එකක් ලෙස පරිගණකයට යැවීම
+    Udp.beginPacket(targetIP, targetPort);
+    Udp.print(payload);
+    Udp.endPacket();
+    Serial.print("[LAN SENT] " + payload);
+
+    // 2. Local Hardware I2S Speaker Playback (MAX98357A හරහා හඬ පිට කිරීම)
+    if (audioIndex > 0) {
+      Serial.println("[I2S PLAYBACK] Playing audio locally via MAX98357A...");
+      for (uint32_t i = 0; i < audioIndex; i++) {
+        I2S.write(audioBuffer[i]); 
+      }
+      Serial.println("[I2S PLAYBACK] Finished!");
+    }
+
+    // 3. Audio File එක ජාලය හරහා Chunks ලෙස MacBook පරිගණකයට යැවීම
+    if (audioIndex > 0) {
+      Serial.println("[NETWORK] Streaming audio bytes over LAN...");
+      uint32_t bytesSent = 0;
+      while (bytesSent < audioIndex) {
+        uint32_t chunkSize = (audioIndex - bytesSent > 512) ? 512 : (audioIndex - bytesSent);
+        Udp.beginPacket(targetIP, targetPort);
+        Udp.write(&audioBuffer[bytesSent], chunkSize);
+        Udp.endPacket();
+        bytesSent += chunkSize;
+        delay(2); // ENC28J60 බෆරය ආරක්ෂා කිරීමට (Anti-congestion delay)
+      }
+      Udp.beginPacket(targetIP, targetPort);
+      Udp.print("AUDIO_END\n");
+      Udp.endPacket();
+      Serial.println("[LAN SENT] Audio Transmission Finished!");
+    }
+  }
+
+  oldButtonState = currentButtonState;
+}
