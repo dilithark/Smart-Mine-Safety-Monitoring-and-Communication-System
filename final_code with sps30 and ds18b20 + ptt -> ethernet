@@ -35,9 +35,9 @@ unsigned int targetPort = 50010;      // UDP Target Port
 const int audioInterval = 125;      // 8kHz (125us)
 unsigned long lastAudioSample = 0;
 unsigned long lastSensorUpdate = 0; 
-const unsigned long sensorInterval = 1000; 
+const unsigned long sensorInterval = 1000; // තත්පර 1ක පරතරය
 
-bool oldButtonState = LOW; // Standard PTT සඳහා ආරම්භක අවස්ථාව LOW වේ (3.3V ක්‍රමයට)
+bool oldButtonState = LOW; 
 bool isRecording = false;
 bool spsFound = false;
 
@@ -46,7 +46,7 @@ void setup() {
   delay(2000); 
 
   Serial.println("\n==============================================");
-  Serial.println(">>> Smart-Mine Standard PTT Node Initialized <<<");
+  Serial.println(">>> Smart-Mine Real-Time PTT Node Active <<<");
   Serial.println("==============================================");
 
   pinMode(BUTTON_PIN, INPUT_PULLDOWN); 
@@ -60,15 +60,13 @@ void setup() {
   Wire.begin();
   if (sps30.begin(&Wire) == 0 && sps30.start() == 0) {
     spsFound = true;
-    Serial.println("[SUCCESS] Sensirion SPS30 Sensor Connected.");
+    Serial.println("[SUCCESS] Sensirion SPS30 Connected.");
   } else {
-    Serial.println("[WARNING] SPS30 Sensor Not Found!");
+    Serial.println("[WARNING] SPS30 Not Found!");
   }
 
-  // 3. SPI2 බ්ලොක් එක ENC28J60 සඳහා සක්‍රීය කිරීම
-  SPI.setMOSI(PB15); 
-  SPI.setMISO(PB14); 
-  SPI.setSCLK(PB13);
+  // 3. SPI2 ბ්ලොක් එක ENC28J60 සඳහා සක්‍රීය කිරීම
+  SPI.setMOSI(PB15); SPI.setMISO(PB14); SPI.setSCLK(PB13);
   SPI.begin(); 
 
   Ethernet.init(ENC_CS_PIN); 
@@ -77,43 +75,44 @@ void setup() {
 
   // 4. Hardware I2S3 බ්ලොක් එක 8kHz වේගයෙන් ආරම්භ කිරීම
   if (I2S.begin(I2S_PHILIPS_MODE, 8000, 8)) {
-    Serial.println("[SUCCESS] Digital I2S Hardware Audio Ready.");
+    Serial.println("[SUCCESS] Digital I2S Audio Hardware Ready.");
   }
 
-  Serial.print("[STATUS] Node IP: ");
-  Serial.println(Ethernet.localIP());
-  Serial.println("Ready. Press and hold the PTT Button to Speak...");
+  Serial.print("[STATUS] Node IP: "); Serial.println(Ethernet.localIP());
+  Serial.println("System Running. Sensors streaming... Press PTT to Speak.");
 }
 
 void loop() {
   bool currentButtonState = digitalRead(BUTTON_PIN);
 
-  // --- කොටස A: තත්පරයෙන් තත්පරයට සෙන්සර් දත්ත Local Monitor එකට දීම (පටිගත නොවන විට) ---
-  if (!isRecording) {
-    if (millis() - lastSensorUpdate >= sensorInterval) {
-      lastSensorUpdate = millis();
-      
-      ds18b20.requestTemperatures();
-      float temp = ds18b20.getTempCByIndex(0);
-      
-      struct sps30_measurement m;
-      float pm25 = 0.0;
-
-      if (spsFound && sps30.read(&m) == 0) {
-        pm25 = m.pm25;
-      }
-      
-      Serial.print("[LIVE LOG] Temp: "); 
-      Serial.print(temp, 1);
-      Serial.print(" °C | PM2.5: "); 
-      Serial.print(pm25, 1); 
-      Serial.println(" ug/m³");
+  // --- කොටස A: සෙන්සර් දත්ත සැමවිටම අඛණ්ඩව Laptop එකට යැවීම (Always Streams Every 1s) ---
+  if (millis() - lastSensorUpdate >= sensorInterval) {
+    lastSensorUpdate = millis();
+    
+    ds18b20.requestTemperatures();
+    float temp = ds18b20.getTempCByIndex(0);
+    
+    struct sps30_measurement m;
+    float pm25 = 0.0;
+    if (spsFound && sps30.read(&m) == 0) {
+      pm25 = m.pm25;
     }
+    
+    // දත්ත පේළිය String එකක් ලෙස සකස් කර ගැනීම
+    String payload = "DATA|Temp:" + String(temp, 2) + "C|PM25:" + String(pm25, 2) + "ug/m3\n";
+    
+    // කෙලින්ම ජාලය හරහා Laptop එකට යැවීම (පටිගත වන අතරතුරද මෙය ක්‍රියාත්මක වේ)
+    Udp.beginPacket(targetIP, targetPort);
+    Udp.print(payload);
+    Udp.endPacket();
+    
+    // Local Serial Monitor එකේ පරීක්ෂාවට මුද්‍රණය කිරීම
+    Serial.print("[SENSOR SENT] " + payload);
   }
 
   // --- කොටස B: PTT RECORDING (බොත්තම ඔබාගෙන සිටින විට - Button is PRESSED) ---
   if (currentButtonState == HIGH && oldButtonState == LOW && !isRecording) {
-    Serial.println("\n[PTT STATUS] Button Pressed -> Recording Audio into RAM... Speak now!");
+    Serial.println("\n[PTT STATUS] Button Pressed -> Recording Audio into RAM...");
     audioIndex = 0; 
     isRecording = true;
   }
@@ -122,38 +121,20 @@ void loop() {
     if (micros() - lastAudioSample >= audioInterval) {
       lastAudioSample = micros();
       if (audioIndex < BUFFER_SIZE) {
-        audioBuffer[audioIndex++] = analogRead(MIC_PIN) >> 4; // 8-bit storage
+        audioBuffer[audioIndex++] = analogRead(MIC_PIN) >> 4; 
       } else {
-        Serial.println("[WARNING] RAM Buffer Full! Release button to transmit data.");
+        Serial.println("[WARNING] RAM Buffer Full! Release button to transmit.");
         isRecording = false;
       }
     }
   }
 
-  // --- කොටස C: TRANSMIT & LOCAL PLAYBACK (බොත්තම අතහළ සැනින් - Button is RELEASED) ---
+  // --- කොටස C: TRANSMIT AUDIO ONLY (බොත්තම අතහළ සැනින් - Button is RELEASED) ---
   if (currentButtonState == LOW && oldButtonState == HIGH && isRecording) {
-    Serial.println("[PTT STATUS] Button Released -> Stop Recording. Streaming Data...");
+    Serial.println("[PTT STATUS] Button Released -> Stop Recording. Sending Voice File...");
     isRecording = false;
 
-    // සෙන්සර් දත්ත ලබාගෙන Payload එක සෑදීම
-    ds18b20.requestTemperatures();
-    float finalTemp = ds18b20.getTempCByIndex(0);
-    
-    struct sps30_measurement m;
-    float finalPm25 = 0.0;
-    if (spsFound && sps30.read(&m) == 0) {
-      finalPm25 = m.pm25;
-    }
-
-    String payload = "DATA|Temp:" + String(finalTemp, 2) + "C|PM25:" + String(finalPm25, 2) + "ug/m3\n";
-    
-    // 1. සෙන්සර් දත්ත String එකක් ලෙස පරිගණකයට යැවීම
-    Udp.beginPacket(targetIP, targetPort);
-    Udp.print(payload);
-    Udp.endPacket();
-    Serial.print("[LAN SENT] " + payload);
-
-    // 2. Local Hardware I2S Speaker Playback (MAX98357A හරහා හඬ පිට කිරීම)
+    // 1. Local Hardware I2S Speaker Playback (MAX98357A හරහා හඬ පිට කිරීම)
     if (audioIndex > 0) {
       Serial.println("[I2S PLAYBACK] Playing audio locally via MAX98357A...");
       for (uint32_t i = 0; i < audioIndex; i++) {
@@ -162,7 +143,7 @@ void loop() {
       Serial.println("[I2S PLAYBACK] Finished!");
     }
 
-    // 3. Audio File එක ජාලය හරහා Chunks ලෙස MacBook පරිගණකයට යැවීම
+    // 2. Audio File එක ජාලය හරහා Chunks ලෙස MacBook පරිගණකයට විකාශනය කිරීම
     if (audioIndex > 0) {
       Serial.println("[NETWORK] Streaming audio bytes over LAN...");
       uint32_t bytesSent = 0;
@@ -174,6 +155,8 @@ void loop() {
         bytesSent += chunkSize;
         delay(2); // ENC28J60 බෆරය ආරක්ෂා කිරීමට (Anti-congestion delay)
       }
+      
+      // හඬ අවසන් වූ බව පවසන සංඥාව යැවීම
       Udp.beginPacket(targetIP, targetPort);
       Udp.print("AUDIO_END\n");
       Udp.endPacket();
