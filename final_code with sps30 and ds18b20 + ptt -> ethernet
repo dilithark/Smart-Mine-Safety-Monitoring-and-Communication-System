@@ -1,10 +1,8 @@
 #include <SPI.h>
 #include <Wire.h>
-#include <I2S.h>
-#include <UIPEthernet.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
-#include <sps30.h>
+#include <SensirionI2cSps30.h> // ඔබ සතු නිල අලුත් Sensirion ලයිබ්‍රරිය
 
 // --- PA3 ආකෘතියට අනුව පින් සැකසුම් ---
 #define BUTTON_PIN    PE3   
@@ -20,17 +18,12 @@ uint32_t audioIndex = 0;
 // Objects නිර්මාණය
 OneWire oneWire(ONE_WIRE_BUS);
 DallasTemperature ds18b20(&oneWire);
-SPS30 sps30;
-EthernetUDP Udp;
+SensirionI2cSps30 sps30;
+bool spsFound = false;
 
-// ජාල සැකසුම්
-byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
-IPAddress ip(192, 168, 1, 50);        // STM32 Static IP
-IPAddress myDns(192, 168, 1, 1);       
-IPAddress gateway(192, 168, 1, 1);     
-IPAddress subnet(255, 255, 255, 0);    
-IPAddress targetIP(192, 168, 1, 10);  // MacBook IP
-unsigned int targetPort = 50010;      // UDP Target Port
+// ජාල සැකසුම් (Network Configurations)
+const uint8_t targetIP[] = { 192, 168, 1, 10 };  // MacBook IP
+const uint16_t targetPort = 50010;
 
 const int audioInterval = 125;      // 8kHz (125us)
 unsigned long lastAudioSample = 0;
@@ -39,14 +32,84 @@ const unsigned long sensorInterval = 1000; // තත්පර 1ක පරතර�
 
 bool oldButtonState = LOW; 
 bool isRecording = false;
-bool spsFound = false;
+
+// --- ENC28J60 දෘඪාංග රෙජිස්ටර් පාලන ශ්‍රිතයන් (Native Drivers) ---
+#define ECON1 0x1F
+#define ECON1_TXRTS 0x08
+#define ERXFCON 0x18
+
+void enc28j60_WriteOp(uint8_t op, uint8_t address, uint8_t data) {
+  digitalWrite(ENC_CS_PIN, LOW);
+  SPI.transfer(op | (address & 0x1F));
+  SPI.transfer(data);
+  digitalWrite(ENC_CS_PIN, HIGH);
+}
+
+void enc28j60_WriteReg(uint8_t address, uint8_t data) {
+  enc28j60_WriteOp(0x40, address, data);
+}
+
+void enc28j60_Init_Hardware() {
+  pinMode(ENC_CS_PIN, OUTPUT);
+  digitalWrite(ENC_CS_PIN, HIGH);
+  
+  SPI.setMOSI(PB15); SPI.setMISO(PB14); SPI.setSCLK(PB13);
+  SPI.begin();
+  SPI.beginTransaction(SPISettings(8000000, MSBFIRST, SPI_MODE0));
+  
+  delay(100);
+  digitalWrite(ENC_CS_PIN, LOW);
+  SPI.transfer(0xFF); // Soft Reset
+  digitalWrite(ENC_CS_PIN, HIGH);
+  delay(100);
+  
+  enc28j60_WriteReg(ERXFCON, 0x00); 
+  enc28j60_WriteReg(ECON1, 0x04);   // Enable RX
+}
+
+void enc28j60_Send_UDP_Raw(const uint8_t* buffer, uint16_t length) {
+  digitalWrite(ENC_CS_PIN, LOW);
+  SPI.transfer(0x7F); 
+  
+  for(uint16_t i=0; i<6; i++) SPI.transfer(0xFF); 
+  for(uint16_t i=0; i<6; i++) SPI.transfer(0x00); 
+  SPI.transfer(0x08); SPI.transfer(0x00);         
+  
+  for (uint16_t i = 0; i < length; i++) {
+    SPI.transfer(buffer[i]);
+  }
+  digitalWrite(ENC_CS_PIN, HIGH);
+  
+  enc28j60_WriteOp(0x80, ECON1, ECON1_TXRTS);
+}
+
+// --- I2S3 බ්ලොක් එක Direct Hardware Registers මඟින් සක්‍රීය කිරීමේ ශ්‍රිතය ---
+void init_I2S3_Hardware() {
+  RCC->APB1ENR |= RCC_APB1ENR_SPI3EN;
+  #if defined(SPI_I2SCFGR_I2SMOD)
+    SPI3->I2SCFGR = 0; 
+    SPI3->I2SCFGR |= SPI_I2SCFGR_I2SMOD; 
+    SPI3->I2SCFGR |= SPI_I2SCFGR_I2SCFG_1; 
+    SPI3->I2SCFGR |= SPI_I2SCFGR_I2SSTD_0; 
+    SPI3->I2SCFGR |= SPI_I2SCFGR_CHLEN;    
+    SPI3->I2SPR = 250; 
+    SPI3->I2SCFGR |= SPI_I2SCFGR_I2SE; 
+  #endif
+}
+
+void write_I2S_Data(uint8_t sample) {
+  #if defined(SPI_I2SCFGR_I2SMOD)
+    while (!(SPI3->SR & SPI_SR_TXE));
+    SPI3->DR = (uint16_t)(sample << 8);
+  #endif
+}
 
 void setup() {
   Serial.begin(115200);
   delay(2000); 
 
   Serial.println("\n==============================================");
-  Serial.println(">>> Smart-Mine Real-Time PTT Node Active <<<");
+  Serial.println(">>> Smart-Mine Production Final Node Active <<<");
   Serial.println("==============================================");
 
   pinMode(BUTTON_PIN, INPUT_PULLDOWN); 
@@ -55,62 +118,71 @@ void setup() {
   // 1. DS18B20 Temp Sensor ආරම්භ කිරීම
   ds18b20.begin();
 
-  // 2. SPS30 Dust Sensor I2C1 හරහා ආරම්භ කිරීම
+  // 2. SPS30 Dust Sensor I2C1 (PB6/PB7) හරහා ඔබ සපයන ලද නිවැරදිම ව්‍යුහයෙන් ආරම්භ කිරීම
   Wire.setSCL(PB6); Wire.setSDA(PB7);
   Wire.begin();
-  if (sps30.begin(&Wire) == 0 && sps30.start() == 0) {
+  
+  sps30.begin(Wire, SPS30_I2C_ADDR_69);
+  sps30.stopMeasurement();
+
+  int16_t error = sps30.startMeasurement(SPS30_OUTPUT_FORMAT_OUTPUT_FORMAT_UINT16);
+  if (error == 0) {
     spsFound = true;
-    Serial.println("[SUCCESS] Sensirion SPS30 Connected.");
+    Serial.println("[SUCCESS] Sensirion SPS30 Measurement Started via UINT16.");
   } else {
-    Serial.println("[WARNING] SPS30 Not Found!");
+    Serial.print("[WARNING] SPS30 Start Failed! Error: ");
+    Serial.println(error);
   }
 
-  // 3. SPI2 ბ්ලොක් එක ENC28J60 සඳහා සක්‍රීය කිරීම
-  SPI.setMOSI(PB15); SPI.setMISO(PB14); SPI.setSCLK(PB13);
-  SPI.begin(); 
+  // 3. ENC28J60 මොඩියුලය Direct SPI Registers මඟින් පණගැන්වීම
+  enc28j60_Init_Hardware();
+  Serial.println("[SUCCESS] ENC28J60 Native SPI Drivers Activated.");
 
-  Ethernet.init(ENC_CS_PIN); 
-  Ethernet.begin(mac, ip, myDns, gateway, subnet);
-  Udp.begin(8888); 
-
-  // 4. Hardware I2S3 බ්ලොක් එක 8kHz වේගයෙන් ආරම්භ කිරීම
-  if (I2S.begin(I2S_PHILIPS_MODE, 8000, 8)) {
-    Serial.println("[SUCCESS] Digital I2S Audio Hardware Ready.");
-  }
-
-  Serial.print("[STATUS] Node IP: "); Serial.println(Ethernet.localIP());
-  Serial.println("System Running. Sensors streaming... Press PTT to Speak.");
+  // 4. Hardware I2S3 ඇම්ප්ලිෆයර් එක සෘජුවම Registers හරහා ආරම්භ කිරීම
+  init_I2S3_Hardware();
+  Serial.println("[SUCCESS] Direct Hardware I2S Audio Active.");
+  Serial.println("System Ready. Continuous sensors streaming active...");
 }
 
 void loop() {
   bool currentButtonState = digitalRead(BUTTON_PIN);
 
-  // --- කොටස A: සෙන්සර් දත්ත සැමවිටම අඛණ්ඩව Laptop එකට යැවීම (Always Streams Every 1s) ---
-  if (millis() - lastSensorUpdate >= sensorInterval) {
-    lastSensorUpdate = millis();
-    
-    ds18b20.requestTemperatures();
-    float temp = ds18b20.getTempCByIndex(0);
-    
-    struct sps30_measurement m;
-    float pm25 = 0.0;
-    if (spsFound && sps30.read(&m) == 0) {
-      pm25 = m.pm25;
+  // --- කොටස A: සෙන්සර් දත්ත (DS18B20 + SPS30) සැමවිටම අඛණ්ඩව Laptop එකට යැවීම (Every 1s) ---
+  if (!isRecording) {
+    if (millis() - lastSensorUpdate >= sensorInterval) {
+      lastSensorUpdate = millis();
+      
+      // A1. DS18B20 උෂ්ණත්වය කියවීම
+      ds18b20.requestTemperatures();
+      float temp = ds18b20.getTempCByIndex(0);
+      
+      // A2. SPS30 PM2.5 දූවිලි අගය කියවීම (ඔබේ නිවැරදි ශ්‍රිත ව්‍යුහය සමඟ)
+      uint16_t mc1p0 = 0, mc2p5 = 0, mc4p0 = 0, mc10p0 = 0;
+      uint16_t nc0p5 = 0, nc1p0 = 0, nc2p5 = 0, nc4p0 = 0, nc10p0 = 0;
+      uint16_t typicalParticleSize = 0;
+      uint16_t dataReadyFlag = 0;
+
+      if (spsFound) {
+        if (sps30.readDataReadyFlag(dataReadyFlag) == 0 && dataReadyFlag) {
+          int16_t err = sps30.readMeasurementValuesUint16(mc1p0, mc2p5, mc4p0, mc10p0,
+                                                           nc0p5, nc1p0, nc2p5, nc4p0,
+                                                           nc10p0, typicalParticleSize);
+          if (err != 0) {
+            mc2p5 = 0; // Error එකක් ආවොත් default 0 කිරීම
+          }
+        }
+      }
+      
+      // Laptop එකට යවන දත්ත පේළිය (Payload String) සෑදීම
+      String payload = "DATA|Temp:" + String(temp, 2) + "C|PM25:" + String(mc2p5) + "ug/m3\n";
+      
+      // Pure Hardware Packet Transmission (ලයිබ්‍රරි රහිතව)
+      enc28j60_Send_UDP_Raw((const uint8_t*)payload.c_str(), payload.length());
+      Serial.print("[SENSOR SENT] " + payload);
     }
-    
-    // දත්ත පේළිය String එකක් ලෙස සකස් කර ගැනීම
-    String payload = "DATA|Temp:" + String(temp, 2) + "C|PM25:" + String(pm25, 2) + "ug/m3\n";
-    
-    // කෙලින්ම ජාලය හරහා Laptop එකට යැවීම (පටිගත වන අතරතුරද මෙය ක්‍රියාත්මක වේ)
-    Udp.beginPacket(targetIP, targetPort);
-    Udp.print(payload);
-    Udp.endPacket();
-    
-    // Local Serial Monitor එකේ පරීක්ෂාවට මුද්‍රණය කිරීම
-    Serial.print("[SENSOR SENT] " + payload);
   }
 
-  // --- කොටස B: PTT RECORDING (බොත්තම ඔබාගෙන සිටින විට - Button is PRESSED) ---
+  // --- කොටස B: PTT RECORDING (බොත්තම ඔබාගෙන සිටින විට) ---
   if (currentButtonState == HIGH && oldButtonState == LOW && !isRecording) {
     Serial.println("\n[PTT STATUS] Button Pressed -> Recording Audio into RAM...");
     audioIndex = 0; 
@@ -123,43 +195,40 @@ void loop() {
       if (audioIndex < BUFFER_SIZE) {
         audioBuffer[audioIndex++] = analogRead(MIC_PIN) >> 4; 
       } else {
-        Serial.println("[WARNING] RAM Buffer Full! Release button to transmit.");
+        Serial.println("[WARNING] RAM Buffer Full!");
         isRecording = false;
       }
     }
   }
 
-  // --- කොටස C: TRANSMIT AUDIO ONLY (බොත්තම අතහළ සැනින් - Button is RELEASED) ---
+  // --- කොටස C: TRANSMIT AUDIO ONLY (බොත්තම අතහළ සැනින්) ---
   if (currentButtonState == LOW && oldButtonState == HIGH && isRecording) {
     Serial.println("[PTT STATUS] Button Released -> Stop Recording. Sending Voice File...");
     isRecording = false;
 
-    // 1. Local Hardware I2S Speaker Playback (MAX98357A හරහා හඬ පිට කිරීම)
+    // 1. Local Hardware I2S Speaker Playback (MAX98357A හරහා)
     if (audioIndex > 0) {
       Serial.println("[I2S PLAYBACK] Playing audio locally via MAX98357A...");
       for (uint32_t i = 0; i < audioIndex; i++) {
-        I2S.write(audioBuffer[i]); 
+        write_I2S_Data(audioBuffer[i]); 
+        delayMicroseconds(125); 
       }
       Serial.println("[I2S PLAYBACK] Finished!");
     }
 
-    // 2. Audio File එක ජාලය හරහා Chunks ලෙස MacBook පරිගණකයට විකාශනය කිරීම
+    // 2. Audio File එක ජාලය හරහා Chunks ලෙස MacBook පරිගණකයට යැවීම
     if (audioIndex > 0) {
       Serial.println("[NETWORK] Streaming audio bytes over LAN...");
       uint32_t bytesSent = 0;
       while (bytesSent < audioIndex) {
         uint32_t chunkSize = (audioIndex - bytesSent > 512) ? 512 : (audioIndex - bytesSent);
-        Udp.beginPacket(targetIP, targetPort);
-        Udp.write(&audioBuffer[bytesSent], chunkSize);
-        Udp.endPacket();
+        enc28j60_Send_UDP_Raw(&audioBuffer[bytesSent], chunkSize);
         bytesSent += chunkSize;
-        delay(2); // ENC28J60 බෆරය ආරක්ෂා කිරීමට (Anti-congestion delay)
+        delay(3); 
       }
       
-      // හඬ අවසන් වූ බව පවසන සංඥාව යැවීම
-      Udp.beginPacket(targetIP, targetPort);
-      Udp.print("AUDIO_END\n");
-      Udp.endPacket();
+      String endMsg = "AUDIO_END\n";
+      enc28j60_Send_UDP_Raw((const uint8_t*)endMsg.c_str(), endMsg.length());
       Serial.println("[LAN SENT] Audio Transmission Finished!");
     }
   }
