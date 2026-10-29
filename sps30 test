@@ -1,0 +1,90 @@
+#include <Arduino.h>
+#include <SensirionI2cSps30.h>
+#include <Wire.h>
+
+#ifdef NO_ERROR
+#undef NO_ERROR
+#endif
+#define NO_ERROR 0
+
+// I2C1 on STM32F407: PB7 = SDA, PB6 = SCL
+#define I2C_SDA_PIN PB7
+#define I2C_SCL_PIN PB6
+
+SensirionI2cSps30 sensor;
+
+static char errorMessage[64];
+static int16_t error;
+
+static bool check(const char* name) {
+    if (error == NO_ERROR) return true;
+    Serial.print(name);
+    Serial.print("() error: ");
+    errorToString(error, errorMessage, sizeof errorMessage);
+    Serial.println(errorMessage);
+    return false;
+}
+
+void setup() {
+    Serial.begin(115200);
+    uint32_t t0 = millis();
+    while (!Serial && millis() - t0 < 2000) {}  // bounded wait, never hangs
+
+    Wire.setSDA(I2C_SDA_PIN);
+    Wire.setSCL(I2C_SCL_PIN);
+    Wire.begin();
+    Wire.setClock(100000);  // SPS30 max is 100 kHz
+
+    sensor.begin(Wire, SPS30_I2C_ADDR_69);
+
+    error = sensor.stopMeasurement();
+    check("stopMeasurement");
+
+    int8_t serialNumber[32] = {0};
+    int8_t productType[8] = {0};
+
+    error = sensor.readSerialNumber(serialNumber, 32);
+    if (check("readSerialNumber")) {
+        Serial.print("serialNumber: ");
+        Serial.println((const char*)serialNumber);
+    }
+
+    error = sensor.readProductType(productType, 8);
+    if (check("readProductType")) {
+        Serial.print("productType: ");
+        Serial.println((const char*)productType);
+    }
+
+    error = sensor.startMeasurement(SPS30_OUTPUT_FORMAT_OUTPUT_FORMAT_FLOAT);
+    check("startMeasurement");
+    delay(1000);
+}
+
+void loop() {
+    uint16_t dataReadyFlag = 0;
+    float mc1p0, mc2p5, mc4p0, mc10p0;
+    float nc0p5, nc1p0, nc2p5, nc4p0, nc10p0;
+    float typicalParticleSize;
+
+    delay(1000);
+
+    error = sensor.readDataReadyFlag(dataReadyFlag);
+    if (!check("readDataReadyFlag") || !dataReadyFlag) return;
+
+    error = sensor.readMeasurementValuesFloat(mc1p0, mc2p5, mc4p0, mc10p0,
+                                              nc0p5, nc1p0, nc2p5, nc4p0,
+                                              nc10p0, typicalParticleSize);
+    if (!check("readMeasurementValuesFloat")) return;
+
+    Serial.print("mc1p0: ");  Serial.print(mc1p0);  Serial.print("\t");
+    Serial.print("mc2p5: ");  Serial.print(mc2p5);  Serial.print("\t");
+    Serial.print("mc4p0: ");  Serial.print(mc4p0);  Serial.print("\t");
+    Serial.print("mc10p0: "); Serial.print(mc10p0); Serial.print("\t");
+    Serial.print("nc0p5: ");  Serial.print(nc0p5);  Serial.print("\t");
+    Serial.print("nc1p0: ");  Serial.print(nc1p0);  Serial.print("\t");
+    Serial.print("nc2p5: ");  Serial.print(nc2p5);  Serial.print("\t");
+    Serial.print("nc4p0: ");  Serial.print(nc4p0);  Serial.print("\t");
+    Serial.print("nc10p0: "); Serial.print(nc10p0); Serial.print("\t");
+    Serial.print("typicalParticleSize: ");
+    Serial.println(typicalParticleSize);
+}
