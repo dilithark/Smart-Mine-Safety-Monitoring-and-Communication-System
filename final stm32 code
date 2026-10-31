@@ -9,9 +9,9 @@
 
 // ---------- Pins ----------
 #define W5500_CS     PB12
-#define MIC_PIN      PA0
+#define MIC_PIN      PA1
 #define PTT_PIN      PE3             // button to GND, internal pull-up
-#define ONE_WIRE_BUS PA1             // moved from PA0 (mic uses PA0)
+#define ONE_WIRE_BUS PA0            
 // SPS30 I2C: SDA = PB7, SCL = PB6
 
 // ---------- Audio ----------
