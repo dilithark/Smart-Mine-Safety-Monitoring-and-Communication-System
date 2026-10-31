@@ -1,0 +1,150 @@
+#include <SPI.h>
+#include <Ethernet.h>
+#include <EthernetUdp.h>
+
+// ---------- Pins ----------
+#define W5500_CS PB12
+#define MIC_PIN  PA1
+#define PTT_PIN  PE3                 // button to GND, internal pull-up
+
+// ---------- Audio ----------
+#define SAMPLE_RATE   8000
+#define SAMPLE_US     (1000000UL / SAMPLE_RATE)    // 125 us
+#define MAX_SECONDS   5
+#define MAX_SAMPLES   (SAMPLE_RATE * MAX_SECONDS)  // 40000 samples = 80 KB
+#define MIN_SAMPLES   (SAMPLE_RATE / 5)            // ignore taps shorter than 0.2 s
+
+// ---------- Network ----------
+byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
+IPAddress localIP(192, 168, 1, 10);
+IPAddress gateway(192, 168, 1, 100);
+IPAddress subnet(255, 255, 255, 0);
+IPAddress pcIP(192, 168, 1, 100);    // the Mac
+
+EthernetUDP Udp;
+const unsigned int pcPort    = 5005;
+const unsigned int localPort = 8888;
+
+// Packet: [type][seq lo][seq hi][samples as uint16 little endian ...]
+#define PKT_DATA 0
+#define PKT_END  1
+#define SAMPLES_PER_PACKET 256
+
+static uint16_t audioBuf[MAX_SAMPLES];
+static uint8_t  pkt[3 + SAMPLES_PER_PACKET * 2];
+
+void sendPacket(uint8_t type, uint16_t seq, const uint8_t *payload, size_t len)
+{
+  pkt[0] = type;
+  pkt[1] = seq & 0xFF;
+  pkt[2] = seq >> 8;
+  if (len) memcpy(&pkt[3], payload, len);
+
+  Udp.beginPacket(pcIP, pcPort);
+  Udp.write(pkt, 3 + len);
+  Udp.endPacket();
+}
+
+void sendAudio(uint32_t count)
+{
+  uint16_t seq = 0;
+  uint32_t sent = 0;
+
+  while (sent < count) {
+    uint32_t n = count - sent;
+    if (n > SAMPLES_PER_PACKET) n = SAMPLES_PER_PACKET;
+    sendPacket(PKT_DATA, seq++, (const uint8_t *)&audioBuf[sent], n * 2);
+    sent += n;
+    delay(2);                        // don't overflow the Mac's receive buffer
+  }
+
+  // END marker carries the total packet count so the Mac can detect losses
+  uint8_t total[2] = { (uint8_t)(seq & 0xFF), (uint8_t)(seq >> 8) };
+  for (int i = 0; i < 3; i++) {
+    sendPacket(PKT_END, seq, total, 2);
+    delay(5);
+  }
+}
+
+uint32_t recordAudio()
+{
+  uint32_t count = 0;
+  uint32_t next = micros();
+
+  while (digitalRead(PTT_PIN) == LOW && count < MAX_SAMPLES) {
+    while ((int32_t)(micros() - next) < 0) { }
+    next += SAMPLE_US;
+    audioBuf[count++] = analogRead(MIC_PIN);
+  }
+  return count;
+}
+
+void printStats(uint32_t count)
+{
+  uint16_t mn = 4095, mx = 0;
+  uint64_t sum = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    if (audioBuf[i] < mn) mn = audioBuf[i];
+    if (audioBuf[i] > mx) mx = audioBuf[i];
+    sum += audioBuf[i];
+  }
+  Serial.print("min=");  Serial.print(mn);
+  Serial.print(" max="); Serial.print(mx);
+  Serial.print(" avg="); Serial.println((uint32_t)(sum / count));
+}
+
+void setup()
+{
+  Serial.begin(115200);
+  delay(1000);
+
+  pinMode(PTT_PIN, INPUT_PULLUP);
+  pinMode(MIC_PIN, INPUT_ANALOG);
+  analogReadResolution(12);
+
+  SPI.setMOSI(PB15);
+  SPI.setMISO(PB14);
+  SPI.setSCLK(PB13);
+  SPI.begin();
+
+  Ethernet.init(W5500_CS);
+  Ethernet.begin(mac, localIP, gateway, gateway, subnet);
+  delay(1000);
+
+  if (Ethernet.hardwareStatus() == EthernetNoHardware) {
+    Serial.println("W5500 not found - check wiring/CS pin");
+    while (true) delay(1000);
+  }
+  Serial.print("Link: ");
+  Serial.println(Ethernet.linkStatus() == LinkON ? "ON" : "OFF");
+  Serial.print("Local IP: ");
+  Serial.println(Ethernet.localIP());
+
+  Udp.begin(localPort);
+  Serial.println("Ready - hold PTT to talk");
+}
+
+void loop()
+{
+  if (digitalRead(PTT_PIN) == LOW) {
+    delay(20);                                   // debounce
+    if (digitalRead(PTT_PIN) != LOW) return;
+
+    Serial.println("Recording...");
+    uint32_t count = recordAudio();
+    Serial.print("Recorded samples: ");
+    Serial.println(count);
+
+    if (count >= MIN_SAMPLES) {
+      printStats(count);
+      Serial.println("Sending...");
+      sendAudio(count);
+      Serial.println("Sent");
+    } else {
+      Serial.println("Too short, discarded");
+    }
+
+    while (digitalRead(PTT_PIN) == LOW) { }      // wait for full release
+    delay(20);
+  }
+}
