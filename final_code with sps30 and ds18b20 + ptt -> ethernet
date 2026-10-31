@@ -1,237 +1,355 @@
+#include <Arduino.h>
 #include <SPI.h>
+#include <Ethernet.h>
+#include <EthernetUdp.h>
 #include <Wire.h>
+#include <SensirionI2cSps30.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
-#include <SensirionI2cSps30.h> // ඔබ සතු නිල අලුත් Sensirion ලයිබ්‍රරිය
 
-// --- PA3 ආකෘතියට අනුව පින් සැකසුම් ---
-#define BUTTON_PIN    PE3   
-#define MIC_PIN       PA1   
-#define ONE_WIRE_BUS  PA0   
-#define ENC_CS_PIN    PB12  // SPI2 CS
+// ---------- Pins ----------
+#define W5500_CS     PB12
+#define MIC_PIN      PA0
+#define PTT_PIN      PE3             // button to GND, internal pull-up
+#define ONE_WIRE_BUS PA1             // moved from PA0 (mic uses PA0)
+// SPS30 I2C: SDA = PB7, SCL = PB6
 
-// --- Audio RAM Buffer ---
-#define BUFFER_SIZE   64000 
-uint8_t audioBuffer[BUFFER_SIZE];
-uint32_t audioIndex = 0;
+// ---------- Audio ----------
+#define SAMPLE_RATE   8000
+#define SAMPLE_US     (1000000UL / SAMPLE_RATE)    // 125 us
+#define MAX_SECONDS   5
+#define MAX_SAMPLES   (SAMPLE_RATE * MAX_SECONDS)  // 40000 samples = 80 KB
+#define MIN_SAMPLES   (SAMPLE_RATE / 5)            // ignore taps shorter than 0.2 s
 
-// Objects නිර්මාණය
-OneWire oneWire(ONE_WIRE_BUS);
-DallasTemperature ds18b20(&oneWire);
+// ---------- Sensors ----------
+#define SPS30_PERIOD_MS 2000
+#define TEMP_PERIOD_MS  1000
+#define TEMP_CONV_MS    800                        // 12-bit conversion needs ~750 ms
+#define SEND_SENSORS_UDP 0                         // set to 1 to also send sensor data to the Mac
+
+// ---------- Network ----------
+byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
+IPAddress localIP(192, 168, 1, 10);
+IPAddress gateway(192, 168, 1, 100);
+IPAddress subnet(255, 255, 255, 0);
+IPAddress pcIP(192, 168, 1, 100);    // the Mac
+
+EthernetUDP Udp;
+const unsigned int pcPort    = 5005;
+const unsigned int localPort = 8888;
+
+// Packet: [type][seq lo][seq hi][payload ...]
+#define PKT_DATA   0
+#define PKT_END    1
+#define PKT_SENSOR 2     // payload: pm1,pm25,pm4,pm10 (uint16 LE), temp x100 (int16 LE)
+#define SAMPLES_PER_PACKET 256
+
+static uint16_t audioBuf[MAX_SAMPLES];
+static uint8_t  pkt[3 + SAMPLES_PER_PACKET * 2];
+
+// ---------- Sensor objects ----------
 SensirionI2cSps30 sps30;
-bool spsFound = false;
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature ds18(&oneWire);
+DeviceAddress tempAddr;
 
-// ජාල සැකසුම් (Network Configurations)
-const uint8_t targetIP[] = { 192, 168, 1, 10 };  // MacBook IP
-const uint16_t targetPort = 50010;
+char errorMessage[128];
+bool sps30Ok = false;
+bool ds18Ok  = false;
 
-const int audioInterval = 125;      // 8kHz (125us)
-unsigned long lastAudioSample = 0;
-unsigned long lastSensorUpdate = 0; 
-const unsigned long sensorInterval = 1000; // තත්පර 1ක පරතරය
+uint16_t lastPM1 = 0, lastPM25 = 0, lastPM4 = 0, lastPM10 = 0;
+float    lastTemp = NAN;
+uint16_t sensorSeq = 0;
 
-bool oldButtonState = LOW; 
-bool isRecording = false;
+uint32_t lastSpsMs = 0;
+uint32_t lastTempReqMs = 0;
+bool     tempPending = false;
 
-// --- ENC28J60 දෘඪාංග රෙජිස්ටර් පාලන ශ්‍රිතයන් (Native Drivers) ---
-#define ECON1 0x1F
-#define ECON1_TXRTS 0x08
-#define ERXFCON 0x18
-
-void enc28j60_WriteOp(uint8_t op, uint8_t address, uint8_t data) {
-  digitalWrite(ENC_CS_PIN, LOW);
-  SPI.transfer(op | (address & 0x1F));
-  SPI.transfer(data);
-  digitalWrite(ENC_CS_PIN, HIGH);
-}
-
-void enc28j60_WriteReg(uint8_t address, uint8_t data) {
-  enc28j60_WriteOp(0x40, address, data);
-}
-
-void enc28j60_Init_Hardware() {
-  pinMode(ENC_CS_PIN, OUTPUT);
-  digitalWrite(ENC_CS_PIN, HIGH);
-  
-  SPI.setMOSI(PB15); SPI.setMISO(PB14); SPI.setSCLK(PB13);
-  SPI.begin();
-  SPI.beginTransaction(SPISettings(8000000, MSBFIRST, SPI_MODE0));
-  
-  delay(100);
-  digitalWrite(ENC_CS_PIN, LOW);
-  SPI.transfer(0xFF); // Soft Reset
-  digitalWrite(ENC_CS_PIN, HIGH);
-  delay(100);
-  
-  enc28j60_WriteReg(ERXFCON, 0x00); 
-  enc28j60_WriteReg(ECON1, 0x04);   // Enable RX
-}
-
-void enc28j60_Send_UDP_Raw(const uint8_t* buffer, uint16_t length) {
-  digitalWrite(ENC_CS_PIN, LOW);
-  SPI.transfer(0x7F); 
-  
-  for(uint16_t i=0; i<6; i++) SPI.transfer(0xFF); 
-  for(uint16_t i=0; i<6; i++) SPI.transfer(0x00); 
-  SPI.transfer(0x08); SPI.transfer(0x00);         
-  
-  for (uint16_t i = 0; i < length; i++) {
-    SPI.transfer(buffer[i]);
-  }
-  digitalWrite(ENC_CS_PIN, HIGH);
-  
-  enc28j60_WriteOp(0x80, ECON1, ECON1_TXRTS);
-}
-
-// --- I2S3 බ්ලොක් එක Direct Hardware Registers මඟින් සක්‍රීය කිරීමේ ශ්‍රිතය ---
-void init_I2S3_Hardware() {
-  RCC->APB1ENR |= RCC_APB1ENR_SPI3EN;
-  #if defined(SPI_I2SCFGR_I2SMOD)
-    SPI3->I2SCFGR = 0; 
-    SPI3->I2SCFGR |= SPI_I2SCFGR_I2SMOD; 
-    SPI3->I2SCFGR |= SPI_I2SCFGR_I2SCFG_1; 
-    SPI3->I2SCFGR |= SPI_I2SCFGR_I2SSTD_0; 
-    SPI3->I2SCFGR |= SPI_I2SCFGR_CHLEN;    
-    SPI3->I2SPR = 250; 
-    SPI3->I2SCFGR |= SPI_I2SCFGR_I2SE; 
-  #endif
-}
-
-void write_I2S_Data(uint8_t sample) {
-  #if defined(SPI_I2SCFGR_I2SMOD)
-    while (!(SPI3->SR & SPI_SR_TXE));
-    SPI3->DR = (uint16_t)(sample << 8);
-  #endif
-}
-
-void setup() {
-  Serial.begin(115200);
-  delay(2000); 
-
-  Serial.println("\n==============================================");
-  Serial.println(">>> Smart-Mine Production Final Node Active <<<");
-  Serial.println("==============================================");
-
-  pinMode(BUTTON_PIN, INPUT_PULLDOWN); 
-  pinMode(MIC_PIN, INPUT);
-
-  // 1. DS18B20 Temp Sensor ආරම්භ කිරීම
-  ds18b20.begin();
-
-  // 2. SPS30 Dust Sensor I2C1 (PB6/PB7) හරහා ඔබ සපයන ලද නිවැරදිම ව්‍යුහයෙන් ආරම්භ කිරීම
-  Wire.setSCL(PB6); Wire.setSDA(PB7);
-  Wire.begin();
-  
-  sps30.begin(Wire, SPS30_I2C_ADDR_69);
-  sps30.stopMeasurement();
-
-  int16_t error = sps30.startMeasurement(SPS30_OUTPUT_FORMAT_OUTPUT_FORMAT_UINT16);
-  if (error == 0) {
-    spsFound = true;
-    Serial.println("[SUCCESS] Sensirion SPS30 Measurement Started via UINT16.");
+// ================= Helpers =================
+void printError(int16_t err) {
+  if (err == 0) {
+    Serial.println("OK");
   } else {
-    Serial.print("[WARNING] SPS30 Start Failed! Error: ");
-    Serial.println(error);
+    errorToString(err, errorMessage, sizeof(errorMessage));
+    Serial.print(errorMessage);
+    Serial.print(" (");
+    Serial.print(err);
+    Serial.println(")");
   }
-
-  // 3. ENC28J60 මොඩියුලය Direct SPI Registers මඟින් පණගැන්වීම
-  enc28j60_Init_Hardware();
-  Serial.println("[SUCCESS] ENC28J60 Native SPI Drivers Activated.");
-
-  // 4. Hardware I2S3 ඇම්ප්ලිෆයර් එක සෘජුවම Registers හරහා ආරම්භ කිරීම
-  init_I2S3_Hardware();
-  Serial.println("[SUCCESS] Direct Hardware I2S Audio Active.");
-  Serial.println("System Ready. Continuous sensors streaming active...");
 }
 
-void loop() {
-  bool currentButtonState = digitalRead(BUTTON_PIN);
+void sendPacket(uint8_t type, uint16_t seq, const uint8_t *payload, size_t len)
+{
+  pkt[0] = type;
+  pkt[1] = seq & 0xFF;
+  pkt[2] = seq >> 8;
+  if (len) memcpy(&pkt[3], payload, len);
 
-  // --- කොටස A: සෙන්සර් දත්ත (DS18B20 + SPS30) සැමවිටම අඛණ්ඩව Laptop එකට යැවීම (Every 1s) ---
-  if (!isRecording) {
-    if (millis() - lastSensorUpdate >= sensorInterval) {
-      lastSensorUpdate = millis();
-      
-      // A1. DS18B20 උෂ්ණත්වය කියවීම
-      ds18b20.requestTemperatures();
-      float temp = ds18b20.getTempCByIndex(0);
-      
-      // A2. SPS30 PM2.5 දූවිලි අගය කියවීම (ඔබේ නිවැරදි ශ්‍රිත ව්‍යුහය සමඟ)
-      uint16_t mc1p0 = 0, mc2p5 = 0, mc4p0 = 0, mc10p0 = 0;
-      uint16_t nc0p5 = 0, nc1p0 = 0, nc2p5 = 0, nc4p0 = 0, nc10p0 = 0;
-      uint16_t typicalParticleSize = 0;
-      uint16_t dataReadyFlag = 0;
+  Udp.beginPacket(pcIP, pcPort);
+  Udp.write(pkt, 3 + len);
+  Udp.endPacket();
+}
 
-      if (spsFound) {
-        if (sps30.readDataReadyFlag(dataReadyFlag) == 0 && dataReadyFlag) {
-          int16_t err = sps30.readMeasurementValuesUint16(mc1p0, mc2p5, mc4p0, mc10p0,
-                                                           nc0p5, nc1p0, nc2p5, nc4p0,
-                                                           nc10p0, typicalParticleSize);
-          if (err != 0) {
-            mc2p5 = 0; // Error එකක් ආවොත් default 0 කිරීම
-          }
-        }
-      }
-      
-      // Laptop එකට යවන දත්ත පේළිය (Payload String) සෑදීම
-      String payload = "DATA|Temp:" + String(temp, 2) + "C|PM25:" + String(mc2p5) + "ug/m3\n";
-      
-      // Pure Hardware Packet Transmission (ලයිබ්‍රරි රහිතව)
-      enc28j60_Send_UDP_Raw((const uint8_t*)payload.c_str(), payload.length());
-      Serial.print("[SENSOR SENT] " + payload);
-    }
+void sendAudio(uint32_t count)
+{
+  uint16_t seq = 0;
+  uint32_t sent = 0;
+
+  while (sent < count) {
+    uint32_t n = count - sent;
+    if (n > SAMPLES_PER_PACKET) n = SAMPLES_PER_PACKET;
+    sendPacket(PKT_DATA, seq++, (const uint8_t *)&audioBuf[sent], n * 2);
+    sent += n;
+    delay(2);                        // don't overflow the Mac's receive buffer
   }
 
-  // --- කොටස B: PTT RECORDING (බොත්තම ඔබාගෙන සිටින විට) ---
-  if (currentButtonState == HIGH && oldButtonState == LOW && !isRecording) {
-    Serial.println("\n[PTT STATUS] Button Pressed -> Recording Audio into RAM...");
-    audioIndex = 0; 
-    isRecording = true;
+  // END marker carries the total packet count so the Mac can detect losses
+  uint8_t total[2] = { (uint8_t)(seq & 0xFF), (uint8_t)(seq >> 8) };
+  for (int i = 0; i < 3; i++) {
+    sendPacket(PKT_END, seq, total, 2);
+    delay(5);
+  }
+}
+
+uint32_t recordAudio()
+{
+  uint32_t count = 0;
+  uint32_t next = micros();
+
+  while (digitalRead(PTT_PIN) == LOW && count < MAX_SAMPLES) {
+    while ((int32_t)(micros() - next) < 0) { }
+    next += SAMPLE_US;
+    audioBuf[count++] = analogRead(MIC_PIN);
+  }
+  return count;
+}
+
+void printStats(uint32_t count)
+{
+  uint16_t mn = 4095, mx = 0;
+  uint64_t sum = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    if (audioBuf[i] < mn) mn = audioBuf[i];
+    if (audioBuf[i] > mx) mx = audioBuf[i];
+    sum += audioBuf[i];
+  }
+  Serial.print("min=");  Serial.print(mn);
+  Serial.print(" max="); Serial.print(mx);
+  Serial.print(" avg="); Serial.println((uint32_t)(sum / count));
+}
+
+// ================= Sensor init =================
+void initSps30()
+{
+  Wire.setSDA(PB7);
+  Wire.setSCL(PB6);
+  Wire.begin();
+  delay(100);
+
+  sps30.begin(Wire, SPS30_I2C_ADDR_69);
+
+  Serial.print("SPS30 stop measurement : ");
+  int16_t err = sps30.stopMeasurement();
+  printError(err);
+  delay(500);
+
+  int8_t serialNumber[32] = {0};
+  Serial.print("SPS30 serial : ");
+  err = sps30.readSerialNumber(serialNumber, sizeof(serialNumber));
+  if (err) printError(err); else Serial.println((char*)serialNumber);
+
+  int8_t productType[16] = {0};
+  Serial.print("SPS30 product : ");
+  err = sps30.readProductType(productType, sizeof(productType));
+  if (err) printError(err); else Serial.println((char*)productType);
+
+  Serial.print("SPS30 start measurement : ");
+  err = sps30.startMeasurement(SPS30_OUTPUT_FORMAT_OUTPUT_FORMAT_UINT16);
+  printError(err);
+
+  sps30Ok = (err == 0);
+}
+
+void initDs18()
+{
+  ds18.begin();
+  int deviceCount = ds18.getDeviceCount();
+  Serial.print("DS18B20 sensors found: ");
+  Serial.println(deviceCount);
+
+  if (deviceCount == 0) {
+    Serial.println("WARNING: No DS18B20 detected (check PA1 + 4.7k pull-up)");
+    return;
   }
 
-  if (isRecording && currentButtonState == HIGH) {
-    if (micros() - lastAudioSample >= audioInterval) {
-      lastAudioSample = micros();
-      if (audioIndex < BUFFER_SIZE) {
-        audioBuffer[audioIndex++] = analogRead(MIC_PIN) >> 4; 
-      } else {
-        Serial.println("[WARNING] RAM Buffer Full!");
-        isRecording = false;
-      }
+  if (ds18.getAddress(tempAddr, 0)) {
+    Serial.print("DS18B20 address: ");
+    for (uint8_t i = 0; i < 8; i++) {
+      if (tempAddr[i] < 16) Serial.print("0");
+      Serial.print(tempAddr[i], HEX);
+      Serial.print(" ");
     }
+    Serial.println();
+    ds18.setResolution(tempAddr, 12);
   }
 
-  // --- කොටස C: TRANSMIT AUDIO ONLY (බොත්තම අතහළ සැනින්) ---
-  if (currentButtonState == LOW && oldButtonState == HIGH && isRecording) {
-    Serial.println("[PTT STATUS] Button Released -> Stop Recording. Sending Voice File...");
-    isRecording = false;
+  ds18.setWaitForConversion(false);   // non-blocking so PTT stays responsive
+  ds18Ok = true;
+}
 
-    // 1. Local Hardware I2S Speaker Playback (MAX98357A හරහා)
-    if (audioIndex > 0) {
-      Serial.println("[I2S PLAYBACK] Playing audio locally via MAX98357A...");
-      for (uint32_t i = 0; i < audioIndex; i++) {
-        write_I2S_Data(audioBuffer[i]); 
-        delayMicroseconds(125); 
-      }
-      Serial.println("[I2S PLAYBACK] Finished!");
-    }
+// ================= Sensor polling (non-blocking) =================
+void sendSensorPacket()
+{
+#if SEND_SENSORS_UDP
+  int16_t t100 = isnan(lastTemp) ? INT16_MIN : (int16_t)(lastTemp * 100.0f);
+  uint8_t p[10];
+  memcpy(&p[0], &lastPM1,  2);
+  memcpy(&p[2], &lastPM25, 2);
+  memcpy(&p[4], &lastPM4,  2);
+  memcpy(&p[6], &lastPM10, 2);
+  memcpy(&p[8], &t100,     2);
+  sendPacket(PKT_SENSOR, sensorSeq++, p, sizeof(p));
+#endif
+}
 
-    // 2. Audio File එක ජාලය හරහා Chunks ලෙස MacBook පරිගණකයට යැවීම
-    if (audioIndex > 0) {
-      Serial.println("[NETWORK] Streaming audio bytes over LAN...");
-      uint32_t bytesSent = 0;
-      while (bytesSent < audioIndex) {
-        uint32_t chunkSize = (audioIndex - bytesSent > 512) ? 512 : (audioIndex - bytesSent);
-        enc28j60_Send_UDP_Raw(&audioBuffer[bytesSent], chunkSize);
-        bytesSent += chunkSize;
-        delay(3); 
-      }
-      
-      String endMsg = "AUDIO_END\n";
-      enc28j60_Send_UDP_Raw((const uint8_t*)endMsg.c_str(), endMsg.length());
-      Serial.println("[LAN SENT] Audio Transmission Finished!");
-    }
+void pollSps30()
+{
+  if (!sps30Ok) return;
+  if (millis() - lastSpsMs < SPS30_PERIOD_MS) return;
+  lastSpsMs = millis();
+
+  uint16_t ready = 0;
+  int16_t err = sps30.readDataReadyFlag(ready);
+  if (err) {
+    Serial.print("SPS30 ready flag error: ");
+    printError(err);
+    return;
+  }
+  if (!ready) {
+    Serial.println("SPS30 measurement not ready");
+    return;
   }
 
-  oldButtonState = currentButtonState;
+  uint16_t mc1, mc25, mc4, mc10;
+  uint16_t nc05, nc1, nc25, nc4, nc10;
+  uint16_t size;
+
+  err = sps30.readMeasurementValuesUint16(mc1, mc25, mc4, mc10,
+                                          nc05, nc1, nc25, nc4, nc10, size);
+  if (err) {
+    Serial.print("SPS30 read error: ");
+    printError(err);
+    return;
+  }
+
+  lastPM1 = mc1; lastPM25 = mc25; lastPM4 = mc4; lastPM10 = mc10;
+
+  Serial.println("----------------------------");
+  Serial.print("PM1.0  : "); Serial.println(mc1);
+  Serial.print("PM2.5  : "); Serial.println(mc25);
+  Serial.print("PM4.0  : "); Serial.println(mc4);
+  Serial.print("PM10   : "); Serial.println(mc10);
+  Serial.print("Particle Size : "); Serial.println(size);
+  Serial.println("----------------------------");
+
+  sendSensorPacket();
+}
+
+void pollDs18()
+{
+  if (!ds18Ok) return;
+
+  if (!tempPending) {
+    if (millis() - lastTempReqMs >= TEMP_PERIOD_MS) {
+      ds18.requestTemperatures();          // returns immediately
+      lastTempReqMs = millis();
+      tempPending = true;
+    }
+  } else if (millis() - lastTempReqMs >= TEMP_CONV_MS) {
+    float t = ds18.getTempCByIndex(0);
+    tempPending = false;
+
+    if (t == DEVICE_DISCONNECTED_C) {
+      Serial.println("DS18B20 disconnected!");
+      lastTemp = NAN;
+    } else {
+      lastTemp = t;
+      Serial.print("Temperature: ");
+      Serial.print(t, 2);
+      Serial.println(" C");
+    }
+  }
+}
+
+// ================= Arduino entry points =================
+void setup()
+{
+  Serial.begin(115200);
+  delay(1000);
+
+  Serial.println();
+  Serial.println("==============================");
+  Serial.println("STM32F407 PTT + SPS30 + DS18B20");
+  Serial.println("==============================");
+
+  pinMode(PTT_PIN, INPUT_PULLUP);
+  pinMode(MIC_PIN, INPUT_ANALOG);
+  analogReadResolution(12);
+
+  // --- Ethernet / SPI ---
+  SPI.setMOSI(PB15);
+  SPI.setMISO(PB14);
+  SPI.setSCLK(PB13);
+  SPI.begin();
+
+  Ethernet.init(W5500_CS);
+  Ethernet.begin(mac, localIP, gateway, gateway, subnet);
+  delay(1000);
+
+  if (Ethernet.hardwareStatus() == EthernetNoHardware) {
+    Serial.println("W5500 not found - check wiring/CS pin");
+    while (true) delay(1000);
+  }
+  Serial.print("Link: ");
+  Serial.println(Ethernet.linkStatus() == LinkON ? "ON" : "OFF");
+  Serial.print("Local IP: ");
+  Serial.println(Ethernet.localIP());
+
+  Udp.begin(localPort);
+
+  // --- Sensors ---
+  initSps30();
+  initDs18();
+
+  Serial.println("Ready - hold PTT to talk");
+}
+
+void loop()
+{
+  if (digitalRead(PTT_PIN) == LOW) {
+    delay(20);                                   // debounce
+    if (digitalRead(PTT_PIN) != LOW) return;
+
+    Serial.println("Recording...");
+    uint32_t count = recordAudio();
+    Serial.print("Recorded samples: ");
+    Serial.println(count);
+
+    if (count >= MIN_SAMPLES) {
+      printStats(count);
+      Serial.println("Sending...");
+      sendAudio(count);
+      Serial.println("Sent");
+    } else {
+      Serial.println("Too short, discarded");
+    }
+
+    while (digitalRead(PTT_PIN) == LOW) { }      // wait for full release
+    delay(20);
+    return;
+  }
+
+  // Idle: service sensors
+  pollSps30();
+  pollDs18();
 }
