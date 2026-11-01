@@ -10,9 +10,8 @@
 // ---------- Pins ----------
 #define W5500_CS     PB12
 #define MIC_PIN      PA1
-#define PTT_PIN      PE3             // button to GND, internal pull-up
-#define ONE_WIRE_BUS PA0       
-
+#define PTT_PIN      PE3
+#define ONE_WIRE_BUS PA0
 // SPS30 I2C: SDA = PB7, SCL = PB6
 
 // ---------- Audio ----------
@@ -26,7 +25,7 @@
 #define SPS30_PERIOD_MS 2000
 #define TEMP_PERIOD_MS  1000
 #define TEMP_CONV_MS    800                        // 12-bit conversion needs ~750 ms
-#define SEND_SENSORS_UDP 0                         // set to 1 to also send sensor data to the Mac
+#define SEND_SENSORS_UDP 1                         // set to 1 to also send sensor data to the Mac
 
 // ---------- Network ----------
 byte mac[] = { 0xDE, 0xAD, 0xBE, 0xEF, 0xFE, 0xED };
@@ -37,6 +36,7 @@ IPAddress pcIP(192, 168, 1, 100);    // the Mac
 
 EthernetUDP Udp;
 const unsigned int pcPort    = 5005;
+
 const unsigned int localPort = 8888;
 
 // Packet: [type][seq lo][seq hi][payload ...]
@@ -68,8 +68,10 @@ bool     tempPending = false;
 
 // ================= Helpers =================
 void printError(int16_t err) {
+
   if (err == 0) {
     Serial.println("OK");
+
   } else {
     errorToString(err, errorMessage, sizeof(errorMessage));
     Serial.print(errorMessage);
@@ -84,6 +86,7 @@ void sendPacket(uint8_t type, uint16_t seq, const uint8_t *payload, size_t len)
   pkt[0] = type;
   pkt[1] = seq & 0xFF;
   pkt[2] = seq >> 8;
+
   if (len) memcpy(&pkt[3], payload, len);
 
   Udp.beginPacket(pcIP, pcPort);
@@ -98,7 +101,8 @@ void sendAudio(uint32_t count)
 
   while (sent < count) {
     uint32_t n = count - sent;
-    if (n > SAMPLES_PER_PACKET) n = SAMPLES_PER_PACKET;
+    if (n > SAMPLES_PER_PACKET) 
+    n = SAMPLES_PER_PACKET;
     sendPacket(PKT_DATA, seq++, (const uint8_t *)&audioBuf[sent], n * 2);
     sent += n;
     delay(2);                        // don't overflow the Mac's receive buffer
@@ -134,17 +138,19 @@ void printStats(uint32_t count)
     if (audioBuf[i] > mx) mx = audioBuf[i];
     sum += audioBuf[i];
   }
-  Serial.print("min="); 
+  Serial.print("min=");  
   Serial.print(mn);
-  Serial.print(" max=");
+
+  Serial.print(" max="); 
   Serial.print(mx);
-  Serial.print(" avg="); 
-  Serial.println((uint32_t)(sum / count));
+
+  Serial.print(" avg=");
+   Serial.println((uint32_t)(sum / count));
 }
 
 // ================= Sensor init =================
-void initSps30()
-{
+void initSps30(){
+
   Wire.setSDA(PB7);
   Wire.setSCL(PB6);
   Wire.begin();
@@ -160,14 +166,16 @@ void initSps30()
   int8_t serialNumber[32] = {0};
   Serial.print("SPS30 serial : ");
   err = sps30.readSerialNumber(serialNumber, sizeof(serialNumber));
+  
   if (err) printError(err); 
-    else Serial.println((char*)serialNumber);
+  else Serial.println((char*)serialNumber);
 
   int8_t productType[16] = {0};
   Serial.print("SPS30 product : ");
   err = sps30.readProductType(productType, sizeof(productType));
+
   if (err) printError(err); 
-    else Serial.println((char*)productType);
+  else Serial.println((char*)productType);
 
   Serial.print("SPS30 start measurement : ");
   err = sps30.startMeasurement(SPS30_OUTPUT_FORMAT_OUTPUT_FORMAT_UINT16);
@@ -184,7 +192,7 @@ void initDs18()
   Serial.println(deviceCount);
 
   if (deviceCount == 0) {
-    Serial.println("WARNING: No DS18B20 detected (check PA1 + 4.7k pull-up)");
+    Serial.println("WARNING: No DS18B20 detected");
     return;
   }
 
@@ -250,13 +258,23 @@ void pollSps30()
 
   lastPM1 = mc1; lastPM25 = mc25; lastPM4 = mc4; lastPM10 = mc10;
 
-  Serial.println("----------------------------");
-  Serial.print("PM1.0  : "); Serial.println(mc1);
-  Serial.print("PM2.5  : "); Serial.println(mc25);
-  Serial.print("PM4.0  : "); Serial.println(mc4);
-  Serial.print("PM10   : "); Serial.println(mc10);
-  Serial.print("Particle Size : "); Serial.println(size);
-  Serial.println("----------------------------");
+  Serial.println("------------- SPS30 -------------");
+  Serial.println("Mass concentration (ug/m3):");
+  Serial.print("  PM1.0 : "); Serial.println(mc1);
+  Serial.print("  PM2.5 : "); Serial.println(mc25);
+  Serial.print("  PM4.0 : "); Serial.println(mc4);
+  Serial.print("  PM10  : "); Serial.println(mc10);
+
+  Serial.println("Number concentration (#/cm3):");
+  Serial.print("  NC0.5 : "); Serial.println(nc05);
+  Serial.print("  NC1.0 : "); Serial.println(nc1);
+  Serial.print("  NC2.5 : "); Serial.println(nc25);
+  Serial.print("  NC4.0 : "); Serial.println(nc4);
+  Serial.print("  NC10  : "); Serial.println(nc10);
+
+  Serial.print("Typical particle size (nm): ");
+  Serial.println(size);
+  Serial.println("---------------------------------");
 
   sendSensorPacket();
 }
@@ -358,4 +376,5 @@ void loop()
   // Idle: service sensors
   pollSps30();
   pollDs18();
+  delay(10);
 }
