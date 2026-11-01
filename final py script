@@ -6,7 +6,7 @@ import time
 from array import array
 import sounddevice as sd
 
-SAMPLE_RATE = 8000
+SAMPLE_RATE = 8000               #analog sampling rate 8KHz
 PLAY_RATE = 48000                 # Macs handle 48 kHz reliably
 UPSAMPLE = PLAY_RATE // SAMPLE_RATE
 PORT = 5005
