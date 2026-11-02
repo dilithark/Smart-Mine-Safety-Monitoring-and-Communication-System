@@ -1,0 +1,78 @@
+#include <Arduino.h>
+
+HardwareSerial S8Serial(PA10, PA9);   // RX, TX
+
+// Read CO2 command
+const uint8_t readCO2Cmd[] = {
+  0xFE, 0x04, 0x00, 0x03,
+  0x00, 0x01, 0xC5, 0xD5
+};
+
+void setup() {
+  Serial.begin(115200);
+
+  S8Serial.begin(9600);
+
+  Serial.println();
+  Serial.println("Senseair S8 CO2 Test");
+}
+
+void loop() {
+
+  // Clear UART buffer
+  while (S8Serial.available())
+    S8Serial.read();
+
+  // Send command
+  S8Serial.write(readCO2Cmd, sizeof(readCO2Cmd));
+
+  delay(50);
+
+  uint8_t response[7];
+  int index = 0;
+
+  unsigned long start = millis();
+
+  while ((millis() - start) < 500) {
+
+    if (S8Serial.available()) {
+
+      response[index++] = S8Serial.read();
+
+      if (index >= 7)
+        break;
+    }
+  }
+
+  if (index == 7) {
+
+    if (response[0] == 0xFE &&
+        response[1] == 0x04 &&
+        response[2] == 0x02) {
+
+      uint16_t co2 =
+          ((uint16_t)response[3] << 8) |
+           response[4];
+
+      Serial.print("CO2 = ");
+      Serial.print(co2);
+      Serial.println(" ppm");
+
+    } else {
+
+      Serial.println("Invalid response");
+
+      for (int i = 0; i < 7; i++) {
+        Serial.print(response[i], HEX);
+        Serial.print(" ");
+      }
+      Serial.println();
+    }
+
+  } else {
+
+    Serial.println("No response from sensor");
+  }
+
+  delay(2000);
+}
