@@ -121,7 +121,7 @@ void loop() {
 
     Serial.println("----------------------------");
 
-    Serial.print("PM1.0  : ");a
+    Serial.print("PM1.0  : ");
     Serial.println(mc1);
 
     Serial.print("PM2.5  : ");
