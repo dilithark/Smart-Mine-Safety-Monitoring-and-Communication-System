@@ -27,34 +27,39 @@ def home():
     if not valid_rows:
         return f"<body style='{error_style}'><h1>Waiting for sensor data...</h1></body>"
 
-    # දත්ත ගොනුවේ ඇති සියලුම අගයන් වෙන්කර ගැනීම
+    # CSV දත්ත තීරු (Columns): time(0), seq(1), pm1_0(2), pm2_5(3), pm4_0(4), pm10(5), temp_c(6), co2(7)
     try:
-        temp_all = [float(r[6]) for r in valid_rows if r[6].strip()]
-        pm25_all = [float(r[3]) for r in valid_rows if r[3].strip()]
-        pm1_all = [float(r[2]) for r in valid_rows if r[2].strip()]
-        pm10_all = [float(r[5]) for r in valid_rows if r[5].strip()]
+        temp_all = [float(r[6]) for r in valid_rows if len(r) > 6 and r[6].strip()]
+        pm25_all = [float(r[3]) for r in valid_rows if len(r) > 3 and r[3].strip()]
+        pm1_all  = [float(r[2]) for r in valid_rows if len(r) > 2 and r[2].strip()]
+        pm10_all = [float(r[5]) for r in valid_rows if len(r) > 5 and r[5].strip()]
+        co2_all  = [float(r[7]) for r in valid_rows if len(r) > 7 and r[7].strip()]
     except Exception:
-        temp_all, pm25_all, pm1_all, pm10_all = [], [], [], []
+        temp_all, pm25_all, pm1_all, pm10_all, co2_all = [], [], [], [], []
 
     # Min, Max, Avg ගණනය කිරීම
-    t_min, t_max, t_avg = get_stats(temp_all)
+    t_min, t_max, t_avg     = get_stats(temp_all)
     p25_min, p25_max, p25_avg = get_stats(pm25_all)
-    p1_min, p1_max, p1_avg = get_stats(pm1_all)
+    p1_min, p1_max, p1_avg   = get_stats(pm1_all)
     p10_min, p10_max, p10_avg = get_stats(pm10_all)
+    co2_min, co2_max, co2_avg = get_stats(co2_all)
 
     last_row = valid_rows[-1]
     time_val = last_row[0]
-    seq_val = last_row[1]
-    temp_val = last_row[6]
+    seq_val  = last_row[1]
+    pm1_val  = last_row[2]
     pm25_val = last_row[3]
-    pm1_val = last_row[2]
+    pm4_val  = last_row[4]
     pm10_val = last_row[5]
+    temp_val = last_row[6]
+    co2_val  = last_row[7] if len(last_row) > 7 else "0"
 
     # Graph එක සඳහා අවසන් දත්ත 15 වෙන්කර ගැනීම
     chart_rows = valid_rows[-15:]
     times_list = [r[0].split(" ")[-1] for r in chart_rows]
-    pm25_list = [float(r[3]) if r[3] else 0 for r in chart_rows]
-    temp_list = [float(r[6]) if r[6] else 0 for r in chart_rows]
+    pm25_list  = [float(r[3]) if len(r) > 3 and r[3] else 0 for r in chart_rows]
+    temp_list  = [float(r[6]) if len(r) > 6 and r[6] else 0 for r in chart_rows]
+    co2_list   = [float(r[7]) if len(r) > 7 and r[7] else 0 for r in chart_rows]
 
     html_page = f"""
     <!DOCTYPE html>
@@ -122,7 +127,7 @@ def home():
             }}
             .grid {{
                 display: grid;
-                grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+                grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
                 gap: 20px;
             }}
             .card {{
@@ -134,6 +139,7 @@ def home():
             }}
             .card.warning {{ border-left: 4px solid #e53935; }}
             .card.alert {{ border-left: 4px solid #fbc02d; }}
+            .card.co2-card {{ border-left: 4px solid #3182ce; }}
             
             .card-title {{
                 font-size: 14px;
@@ -151,14 +157,14 @@ def home():
             /* Stats Buttons/Badges Styling */
             .stats-container {{
                 display: flex;
-                gap: 8px;
+                gap: 6px;
                 margin-top: 10px;
             }}
             .stat-btn {{
                 background-color: #edf2f7;
                 color: #4a5568;
                 font-size: 11px;
-                padding: 4px 8px;
+                padding: 4px 6px;
                 border-radius: 6px;
                 font-weight: 600;
                 border: 1px solid #e2e8f0;
@@ -196,6 +202,16 @@ def home():
                         <span class="stat-btn">Min: {t_min:.1f}</span>
                         <span class="stat-btn">Avg: {t_avg:.1f}</span>
                         <span class="stat-btn">Max: {t_max:.1f}</span>
+                    </div>
+                </div>
+
+                <div class="card co2-card">
+                    <div class="card-title">CO2 Level</div>
+                    <div class="card-value">{co2_val} ppm</div>
+                    <div class="stats-container">
+                        <span class="stat-btn">Min: {co2_min:.0f}</span>
+                        <span class="stat-btn">Avg: {co2_avg:.0f}</span>
+                        <span class="stat-btn">Max: {co2_max:.0f}</span>
                     </div>
                 </div>
                 
@@ -244,7 +260,7 @@ def home():
                     labels: {times_list},
                     datasets: [
                         {{
-                            label: 'PM 2.5 Level',
+                            label: 'PM 2.5 Level (µg/m³)',
                             data: {pm25_list},
                             borderColor: '#38b2ac',
                             backgroundColor: 'rgba(56, 178, 172, 0.1)',
@@ -257,6 +273,15 @@ def home():
                             data: {temp_list},
                             borderColor: '#ed8936',
                             backgroundColor: 'rgba(237, 137, 54, 0.1)',
+                            borderWidth: 2,
+                            fill: true,
+                            tension: 0.3
+                        }},
+                        {{
+                            label: 'CO2 Level (ppm)',
+                            data: {co2_list},
+                            borderColor: '#3182ce',
+                            backgroundColor: 'rgba(49, 130, 206, 0.1)',
                             borderWidth: 2,
                             fill: true,
                             tension: 0.3

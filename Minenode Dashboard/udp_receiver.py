@@ -29,7 +29,7 @@ print("Output device:", sd.query_devices(kind="output")["name"])
 print(f"Listening on UDP {PORT} ...\n", flush=True)
 
 chunks = {}
-last_sensor = {}                 # latest reading, handy if you extend this later
+last_sensor = {}                 
 play_lock = threading.Lock()     # prevents overlapping playback
 
 # ---------- CSV logging ----------
@@ -40,18 +40,18 @@ if LOG_CSV:
     csv_file = open(CSV_PATH, "a", newline="")
     csv_writer = csv.writer(csv_file)
     if new_file:
-        csv_writer.writerow(["time", "seq", "pm1_0", "pm2_5", "pm4_0", "pm10", "temp_c"])
+        csv_writer.writerow(["time", "seq", "pm1_0", "pm2_5", "pm4_0", "pm10", "temp_c", "co2"])
         csv_file.flush()
 
 # ---------- Terminal table ----------
-HEADER = f"{'Time':<9} {'Seq':>6} | {'PM1.0':>6} {'PM2.5':>6} {'PM4.0':>6} {'PM10':>6} | {'Temp':>9}"
+HEADER = f"{'Time':<9} {'Seq':>6} | {'PM1.0':>6} {'PM2.5':>6} {'PM4.0':>6} {'PM10':>6} | {'Temp':>9} {'CO2':>8}"
 SEPARATOR = "-" * len(HEADER)
 rows_printed = 0
 
 
 def print_header():
     print(SEPARATOR)
-    print(HEADER + "   (PM in ug/m3)")
+    print(HEADER + "   (PM in ug/m3, CO2 in ppm)")
     print(SEPARATOR, flush=True)
 
 
@@ -61,29 +61,30 @@ print_header()
 def handle_sensor(data):
     global rows_printed
 
-    # Packet: [type][seq lo][seq hi] + pm1,pm25,pm4,pm10 (uint16 LE) + temp*100 (int16 LE)
-    if len(data) < 3 + 10:
+    # Packet: [type][seq lo][seq hi] + pm1,pm25,pm4,pm10 (uint16) + temp*100 (int16) + co2 (uint16) -> 3 + 12 bytes
+    if len(data) < 3 + 12:
         print(f"Short sensor packet ({len(data)} bytes), ignored", flush=True)
         return
 
     seq = data[1] | (data[2] << 8)
-    pm1, pm25, pm4, pm10, t100 = struct.unpack("<HHHHh", data[3:13])
+    pm1, pm25, pm4, pm10, t100, co2 = struct.unpack("<HHHHhH", data[3:15])
     temp = None if t100 == TEMP_INVALID else t100 / 100.0
 
-    last_sensor.update(seq=seq, pm1=pm1, pm25=pm25, pm4=pm4, pm10=pm10, temp=temp)
+    last_sensor.update(seq=seq, pm1=pm1, pm25=pm25, pm4=pm4, pm10=pm10, temp=temp, co2=co2)
 
     # Re-print the header every 20 rows so it stays visible
     if rows_printed and rows_printed % 20 == 0:
         print_header()
 
     temp_str = f"{temp:.2f} C" if temp is not None else "n/a"
+    co2_str = f"{co2} ppm"
     now = time.strftime("%H:%M:%S")
-    print(f"{now:<9} {seq:>6} | {pm1:>6} {pm25:>6} {pm4:>6} {pm10:>6} | {temp_str:>9}", flush=True)
+    print(f"{now:<9} {seq:>6} | {pm1:>6} {pm25:>6} {pm4:>6} {pm10:>6} | {temp_str:>9} {co2_str:>8}", flush=True)
     rows_printed += 1
 
     if csv_writer:
         csv_writer.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), seq, pm1, pm25, pm4, pm10,
-                             "" if temp is None else f"{temp:.2f}"])
+                             "" if temp is None else f"{temp:.2f}", co2])
         csv_file.flush()
 
 
@@ -130,7 +131,6 @@ try:
             chunks[seq] = data[3:]
         elif ptype == PKT_END and chunks:
             expected = data[3] | (data[4] << 8) if len(data) >= 5 else len(chunks)
-            # play in the background so sensor rows keep printing during playback
             threading.Thread(target=play, args=(chunks, expected), daemon=True).start()
             chunks = {}
         elif ptype == PKT_SENSOR:
