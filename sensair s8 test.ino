@@ -13,7 +13,7 @@
   #define S8_RX_PIN PD9         // Rx pin which the S8 Tx pin is attached to (change if it is needed)
   #define S8_TX_PIN PD8         // Tx pin which the S8 Rx pin is attached to (change if it is needed)
 #else
-  #define S8_UART_PORT  1     // Change UART port if it is needed
+  #define S8_UART_PORT  3     // Change UART port if it is needed
 #endif
 /* END CONFIGURATION */
 
@@ -75,18 +75,20 @@ void setup() {
 
 void loop() {
   
-  //printf("Millis: %lu\n", millis());
+  int co2 = sensor_S8->get_co2();
 
-  // Get CO2 measure
-  sensor.co2 = sensor_S8->get_co2();
-  printf("CO2 value = %d ppm\n", sensor.co2);
-
-  //Serial.printf("/*%u*/\n", sensor.co2);   // Format to use with Serial Studio program
-
-  // Compare with PWM output
-  //sensor.pwm_output = sensor_S8->get_PWM_output();
-  //printf("PWM output = %0.0f ppm\n", (sensor.pwm_output / 16383.0) * 2000.0);
-
+if (co2 < 0)
+{
+    Serial.print("Error reading CO2: ");
+    Serial.println(co2);
+}
+else
+{
+    Serial.print("CO2 = ");
+    Serial.print(co2);
+    Serial.println(" ppm");
+}
+  
   // Wait 5 second for next measure
-  delay(5000);
+  delay(1000);
 }
