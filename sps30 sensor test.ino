@@ -5,6 +5,7 @@
 SensirionI2cSps30 sensor;
 
 char errorMessage[128];
+
 int16_t error;
 
 void printError(int16_t err) {
