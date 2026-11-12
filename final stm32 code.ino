@@ -6,6 +6,9 @@
 #include <SensirionI2cSps30.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include <modbus_crc.h>
+#include <s8_uart.h>
+#include <utils.h>
 
 // ---------- Pins ----------
 #define W5500_CS     PB12
@@ -13,6 +16,14 @@
 #define PTT_PIN      PE3
 #define ONE_WIRE_BUS PA0
 // SPS30 I2C: SDA = PB7, SCL = PB6
+
+// ---------- S8 UART Config ----------
+#if (defined USE_SOFTWARE_SERIAL || defined ARDUINO_ARCH_RP2040)
+  #define S8_RX_PIN PD9         // Rx pin which the S8 Tx pin is attached to (change if it is needed)
+  #define S8_TX_PIN PD8         // Tx pin which the S8 Rx pin is attached to (change if it is needed)
+#else
+  #define S8_UART_PORT  3       // Change UART port if it is needed
+#endif
 
 // ---------- Audio ----------
 #define SAMPLE_RATE   8000
@@ -22,9 +33,10 @@
 #define MIN_SAMPLES   (SAMPLE_RATE / 5)            // ignore taps shorter than 0.2 s
 
 // ---------- Sensors ----------
-#define SPS30_PERIOD_MS 2000
-#define TEMP_PERIOD_MS  1000
-#define TEMP_CONV_MS    800                        // 12-bit conversion needs ~750 ms
+#define SPS30_PERIOD_MS  2000
+#define TEMP_PERIOD_MS   1000
+#define TEMP_CONV_MS     800                       // 12-bit conversion needs ~750 ms
+#define CO2_PERIOD_MS    1000
 #define SEND_SENSORS_UDP 1                         // set to 1 to also send sensor data to the Mac
 
 // ---------- Network ----------
@@ -36,19 +48,32 @@ IPAddress pcIP(192, 168, 1, 100);    // the Mac
 
 EthernetUDP Udp;
 const unsigned int pcPort    = 5005;
-
 const unsigned int localPort = 8888;
 
 // Packet: [type][seq lo][seq hi][payload ...]
 #define PKT_DATA   0
 #define PKT_END    1
-#define PKT_SENSOR 2     // payload: pm1,pm25,pm4,pm10 (uint16 LE), temp x100 (int16 LE)
+#define PKT_SENSOR 2     // payload: pm1,pm25,pm4,pm10 (uint16 LE), temp x100 (int16 LE), co2 (uint16 LE)
 #define SAMPLES_PER_PACKET 256
 
 static uint16_t audioBuf[MAX_SAMPLES];
 static uint8_t  pkt[3 + SAMPLES_PER_PACKET * 2];
 
 // ---------- Sensor objects ----------
+#ifdef USE_SOFTWARE_SERIAL
+  SoftwareSerial S8_serial(S8_RX_PIN, S8_TX_PIN);
+#else
+  #if defined(ARDUINO_ARCH_RP2040)
+    REDIRECT_STDOUT_TO(Serial)
+    UART S8_serial(S8_TX_PIN, S8_RX_PIN, NC, NC);
+  #else
+    HardwareSerial S8_serial(S8_UART_PORT);   
+  #endif
+#endif
+
+S8_UART *sensor_S8;
+S8_sensor sensor;
+
 SensirionI2cSps30 sps30;
 OneWire oneWire(ONE_WIRE_BUS);
 DallasTemperature ds18(&oneWire);
@@ -57,21 +82,22 @@ DeviceAddress tempAddr;
 char errorMessage[128];
 bool sps30Ok = false;
 bool ds18Ok  = false;
+bool s8Ok    = false;
 
 uint16_t lastPM1 = 0, lastPM25 = 0, lastPM4 = 0, lastPM10 = 0;
 float    lastTemp = NAN;
+uint16_t lastCO2  = 0;
 uint16_t sensorSeq = 0;
 
 uint32_t lastSpsMs = 0;
 uint32_t lastTempReqMs = 0;
+uint32_t lastCo2Ms = 0;
 bool     tempPending = false;
 
 // ================= Helpers =================
 void printError(int16_t err) {
-
   if (err == 0) {
     Serial.println("OK");
-
   } else {
     errorToString(err, errorMessage, sizeof(errorMessage));
     Serial.print(errorMessage);
@@ -102,7 +128,7 @@ void sendAudio(uint32_t count)
   while (sent < count) {
     uint32_t n = count - sent;
     if (n > SAMPLES_PER_PACKET) 
-    n = SAMPLES_PER_PACKET;
+      n = SAMPLES_PER_PACKET;
     sendPacket(PKT_DATA, seq++, (const uint8_t *)&audioBuf[sent], n * 2);
     sent += n;
     delay(2);                        // don't overflow the Mac's receive buffer
@@ -140,17 +166,38 @@ void printStats(uint32_t count)
   }
   Serial.print("min=");  
   Serial.print(mn);
-
   Serial.print(" max="); 
   Serial.print(mx);
-
   Serial.print(" avg=");
-   Serial.println((uint32_t)(sum / count));
+  Serial.println((uint32_t)(sum / count));
 }
 
 // ================= Sensor init =================
-void initSps30(){
+void initS8()
+{
+  S8_serial.begin(S8_BAUDRATE);
+  sensor_S8 = new S8_UART(S8_serial);
 
+  sensor_S8->get_firmware_version(sensor.firm_version);
+  int len = strlen(sensor.firm_version);
+  if (len == 0) {
+    Serial.println("WARNING: SenseAir S8 CO2 sensor not found!");
+    return;
+  }
+
+  Serial.println(">>> SenseAir S8 NDIR CO2 sensor <<<");
+  Serial.print("Firmware version: ");
+  Serial.println(sensor.firm_version);
+  sensor.sensor_id = sensor_S8->get_sensor_ID();
+  Serial.print("Sensor ID: 0x"); 
+  printIntToHex(sensor.sensor_id, 4); 
+  Serial.println("");
+
+  s8Ok = true;
+}
+
+void initSps30()
+{
   Wire.setSDA(PB7);
   Wire.setSCL(PB6);
   Wire.begin();
@@ -216,14 +263,33 @@ void sendSensorPacket()
 {
 #if SEND_SENSORS_UDP
   int16_t t100 = isnan(lastTemp) ? INT16_MIN : (int16_t)(lastTemp * 100.0f);
-  uint8_t p[10];
-  memcpy(&p[0], &lastPM1,  2);
-  memcpy(&p[2], &lastPM25, 2);
-  memcpy(&p[4], &lastPM4,  2);
-  memcpy(&p[6], &lastPM10, 2);
-  memcpy(&p[8], &t100,     2);
+  uint8_t p[12];
+  memcpy(&p[0],  &lastPM1,  2);
+  memcpy(&p[2],  &lastPM25, 2);
+  memcpy(&p[4],  &lastPM4,  2);
+  memcpy(&p[6],  &lastPM10, 2);
+  memcpy(&p[8],  &t100,     2);
+  memcpy(&p[10], &lastCO2,  2);
   sendPacket(PKT_SENSOR, sensorSeq++, p, sizeof(p));
 #endif
+}
+
+void pollS8()
+{
+  if (!s8Ok) return;
+  if (millis() - lastCo2Ms < CO2_PERIOD_MS) return;
+  lastCo2Ms = millis();
+
+  int co2 = sensor_S8->get_co2();
+  if (co2 < 0) {
+    Serial.print("Error reading CO2: ");
+    Serial.println(co2);
+  } else {
+    lastCO2 = (uint16_t)co2;
+    Serial.print("CO2 = ");
+    Serial.print(co2);
+    Serial.println(" ppm");
+  }
 }
 
 void pollSps30()
@@ -309,12 +375,16 @@ void pollDs18()
 void setup()
 {
   Serial.begin(115200);
-  delay(1000);
+  int i = 0;
+  while (!Serial && i < 50) {
+    delay(10);
+    i++;
+  }
 
   Serial.println();
-  Serial.println("==============================");
-  Serial.println("STM32F407 PTT + SPS30 + DS18B20");
-  Serial.println("==============================");
+  Serial.println("========================================");
+  Serial.println("STM32F407 PTT + SPS30 + DS18B20 + S8 CO2");
+  Serial.println("========================================");
 
   pinMode(PTT_PIN, INPUT_PULLUP);
   pinMode(MIC_PIN, INPUT_ANALOG);
@@ -342,10 +412,12 @@ void setup()
   Udp.begin(localPort);
 
   // --- Sensors ---
+  initS8();
   initSps30();
   initDs18();
 
   Serial.println("Ready - hold PTT to talk");
+  Serial.flush();
 }
 
 void loop()
@@ -374,6 +446,7 @@ void loop()
   }
 
   // Idle: service sensors
+  pollS8();
   pollSps30();
   pollDs18();
   delay(10);
