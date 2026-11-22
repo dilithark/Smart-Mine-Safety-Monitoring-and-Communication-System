@@ -16,6 +16,10 @@
 #define PTT_PIN      PE3
 #define ONE_WIRE_BUS PA0
 // SPS30 I2C: SDA = PB7, SCL = PB6
+//Connect the ST-Link:- SWDIO → PA13
+//- SWCLK → PA14
+//- GND → GND
+//- 3.3V (if needed for reference)
 
 // ---------- S8 UART Config ----------
 #if (defined USE_SOFTWARE_SERIAL || defined ARDUINO_ARCH_RP2040)
