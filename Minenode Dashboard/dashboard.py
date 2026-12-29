@@ -15,7 +15,7 @@ SAMPLE_RATE = 8000               # analog sampling rate 8 kHz
 PLAY_RATE = 48000                # Macs handle 48 kHz reliably
 UPSAMPLE = PLAY_RATE // SAMPLE_RATE
 PORT = 5005
-WEB_PORT = 5050                  # avoids macOS AirPlay conflict on port 5000
+WEB_PORT = 5000                  # avoids macOS AirPlay conflict on port 5000
 MAX_GAIN = 100                   # cap so silence doesn't become loud hiss
 
 PKT_DATA = 0
